@@ -33,7 +33,9 @@
 #include <linux/io.h>
 #include <linux/acpi.h>
 #include <linux/list.h>
+#include <linux/platform_device.h>
 #include <linux/uuid.h>
+#include <linux/version.h>
 
 #define DRIVER_NAME	"spbm"
 #define SPBM_SIZE	0x1000
@@ -146,6 +148,7 @@ static const struct spbm_chan pwr_eff_chans[] = {
 
 struct spbm_priv {
 	void __iomem *base;
+	bool temp_kelvin;	/* NVDA8810 temps are decidegrees K (0.1 K) */
 	u32 pwr_off[N_PWR];
 	u32 pwr_cap_off[N_PWR];	/* OS limit for power_cap, or OFF_UNKNOWN */
 	u32 pwr_max_off[N_PWR];	/* firmware limit ceiling for power_max */
@@ -241,7 +244,10 @@ static int spbm_read(struct device *dev, enum hwmon_sensor_types type,
 	if (type == hwmon_temp && attr == hwmon_temp_input && ch < N_TEMP &&
 	    p->temp_off[ch] != OFF_UNKNOWN) {
 		raw = ioread32(p->base + p->temp_off[ch]);
-		*val = (long)raw * 10; /* centidegrees -> millidegrees C */
+		if (p->temp_kelvin)
+			*val = (long)raw * 100 - 273150; /* 0.1 K -> mC */
+		else
+			*val = (long)raw * 10; /* centidegrees -> mC */
 		return 0;
 	}
 	return -EOPNOTSUPP;
@@ -499,11 +505,73 @@ static int spbm_dsm_resolve_offsets(struct device *dev, acpi_handle handle,
 	return resolved;
 }
 
+/*
+ * N1X laptops (NVDA8810 MTEL) expose the SPBM block via _DSM function 1
+ * ("SPBM") and _CRS, but _DSM function 2 returns numeric register IDs rather
+ * than SPBM_*_OFFSET strings. Fall back to the verified N1X SPBM layout when
+ * string-based resolution yields no offsets.
+ */
+static int spbm_apply_nvda8810_defaults(struct spbm_priv *p)
+{
+	static const struct {
+		const char *key;
+		u32 off;
+	} defaults[] = {
+		{ "SPBM_TE_SYS_TOTAL_TELEMETRY_OFFSET",			0x300 },
+		{ "SPBM_TE_SOC_PKG_TELEMETRY_OFFSET",			0x304 },
+		{ "SPBM_TE_C_AND_G_TELEMETRY_OFFSET",			0x308 },
+		{ "SPBM_TE_CPU_P_TELEMETRY_OFFSET",			0x30C },
+		{ "SPBM_TE_CPU_E_TELEMETRY_OFFSET",			0x310 },
+		{ "SPBM_TE_VCORE_TELEMETRY_OFFSET",			0x314 },
+		{ "SPBM_TE_CHR_TELEMETRY_OFFSET",			0x31C },
+		{ "SPBM_TE_TOTAL_GPU_OUT_OFFSET",			0x324 },
+		{ "SPBM_TE_PREREG_IN_OFFSET",				0x338 },
+		{ "SPBM_PWR_AVG_EWMA_S_PL1_OFFSET",			0x800 },
+		{ "SPBM_PWR_AVG_EWMA_S_PL2_OFFSET",			0x804 },
+		{ "SPBM_PWR_AVG_EWMA_S_SYSPL1_OFFSET",			0x80C },
+		{ "SPBM_PWR_AVG_EWMA_S_SYSPL2_OFFSET",			0x810 },
+		{ "SPBM_PL1_VAL_OS_OFFSET",				0x120 },
+		{ "SPBM_PL2_VAL_OS_OFFSET",				0x124 },
+		{ "SPBM_SYSPL1_VAL_OS_OFFSET",				0x130 },
+		{ "SPBM_SYSPL2_VAL_OS_OFFSET",				0x134 },
+		{ "SPBM_PL1_VAL_OFFSET",				0x160 },
+		{ "SPBM_PL2_VAL_OFFSET",				0x164 },
+		{ "SPBM_SYSPL1_VAL_OFFSET",				0x170 },
+		{ "SPBM_SYSPL2_VAL_OFFSET",				0x174 },
+		{ "SPBM_PKG_TJ_MAX_OFFSET",				0x818 },
+		{ "SPBM_PKG_TJ_MAX_C_OFFSET",				0x81C },
+		{ "SPBM_PKG_THERMAL_ZONE_TEMP_CPU_E_CLU_0_OFFSET",	0x820 },
+		{ "SPBM_PKG_THERMAL_ZONE_TEMP_CPU_P_CLU_0_OFFSET",	0x824 },
+		{ "SPBM_PKG_THERMAL_ZONE_TEMP_CPU_E_CLU_1_OFFSET",	0x828 },
+		{ "SPBM_PKG_THERMAL_ZONE_TEMP_CPU_P_CLU_1_OFFSET",	0x82C },
+		{ "SPBM_PKG_THERMAL_ZONE_TEMP_GPU_OFFSET",		0x830 },
+		{ "SPBM_PKG_THERMAL_ZONE_TEMP_SOC_OFFSET",		0x834 },
+		{ "SPBM_PKG_THERMAL_ZONE_TEMP_DLA_OFFSET",		0x838 },
+	};
+	int i, resolved = 0;
+
+	for (i = 0; i < ARRAY_SIZE(defaults); i++) {
+		const char *k = defaults[i].key;
+		u32 off = defaults[i].off;
+
+		if (spbm_try_resolve(k, off, pwr_chans, p->pwr_off, N_PWR) ||
+		    spbm_try_resolve(k, off, temp_chans, p->temp_off, N_TEMP) ||
+		    spbm_try_resolve(k, off, status_chans, p->status_off,
+				     N_STATUS) ||
+		    spbm_try_resolve(k, off, pl_os_chans, p->pl_os_off,
+				     N_PL_OS) ||
+		    spbm_try_resolve(k, off, pwr_eff_chans, p->pwr_eff_resolve,
+				     N_PWR_EFF))
+			resolved++;
+	}
+	p->temp_kelvin = true;
+	return resolved;
+}
+
 /* ACPI driver */
 
-static int spbm_add(struct acpi_device *adev)
+static int spbm_probe_common(struct device *dev, struct acpi_device *adev)
 {
-	struct device *dev = &adev->dev;
 	struct list_head res_list;
 	struct resource_entry *re;
 	resource_size_t phys = 0;
@@ -552,10 +620,16 @@ static int spbm_add(struct acpi_device *adev)
 		if (ret > 0)
 			resolved += ret;
 	}
-	dev_info(dev, "resolved %d/%zu register offsets from _DSM\n",
-		 resolved,
-		 N_PWR + N_NRG + N_TEMP + N_STATUS + N_PL_OS + N_PWR_HIGH +
-		 N_PWR_LOW + N_PWR_EFF);
+	if (resolved == 0 && !strcmp(acpi_device_hid(adev), "NVDA8810")) {
+		resolved = spbm_apply_nvda8810_defaults(p);
+		dev_info(dev, "using NVDA8810 fallback map (%d register offsets)\n",
+			 resolved);
+	} else {
+		dev_info(dev, "resolved %d/%zu register offsets from _DSM\n",
+			 resolved,
+			 N_PWR + N_NRG + N_TEMP + N_STATUS + N_PL_OS +
+			 N_PWR_HIGH + N_PWR_LOW + N_PWR_EFF);
+	}
 
 	/*
 	 * Map OS power limit offsets to power_cap on matching power channels.
@@ -686,9 +760,34 @@ static int spbm_add(struct acpi_device *adev)
 
 static const struct acpi_device_id spbm_acpi_ids[] = {
 	{ "NVDA8800", 0 },
+	{ "NVDA8810", 0 },
 	{ }
 };
 MODULE_DEVICE_TABLE(acpi, spbm_acpi_ids);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+static int spbm_platform_probe(struct platform_device *pdev)
+{
+	struct acpi_device *adev = ACPI_COMPANION(&pdev->dev);
+
+	if (!adev)
+		return -ENODEV;
+	return spbm_probe_common(&pdev->dev, adev);
+}
+
+static struct platform_driver spbm_driver = {
+	.probe = spbm_platform_probe,
+	.driver = {
+		.name = DRIVER_NAME,
+		.acpi_match_table = spbm_acpi_ids,
+	},
+};
+module_platform_driver(spbm_driver);
+#else
+static int spbm_add(struct acpi_device *adev)
+{
+	return spbm_probe_common(&adev->dev, adev);
+}
 
 static struct acpi_driver spbm_driver = {
 	.name = DRIVER_NAME,
@@ -698,6 +797,7 @@ static struct acpi_driver spbm_driver = {
 	},
 };
 module_acpi_driver(spbm_driver);
+#endif
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Antheas Kapenekakis <antheas@cs.aau.dk>");
